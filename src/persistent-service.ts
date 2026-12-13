@@ -32,6 +32,10 @@ export interface ServiceRegistration {
   launchdLabel?: string;
   plistPath?: string;
   launchctlEnvPrevious?: { present: boolean; value?: string };
+  /** Windows (Task Scheduler) installation. Set only on win32. */
+  windowsTaskName?: string;
+  launcherPath?: string;
+  windowsEnvPrevious?: { present: boolean; value?: string };
 }
 
 export interface WakeIntent {
@@ -95,8 +99,14 @@ function writeWakeIntent(file: string, intent: WakeIntent): void {
   // submission. A machine restart must not erase our evidence of possible delivery.
   const fd = fs.openSync(file, "r");
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  const directory = fs.openSync(path.dirname(file), "r");
-  try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+  // Windows cannot fsync a directory handle (FlushFileBuffers rejects it), and NTFS
+  // journals directory entries with the file metadata, so the directory fsync is
+  // POSIX-only. Without this guard every wake on Windows fails and the pump reports
+  // 'unavailable'.
+  if (process.platform !== "win32") {
+    const directory = fs.openSync(path.dirname(file), "r");
+    try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+  }
 }
 
 /** SQLite CAS avoids two recovering daemons reclaiming the same stale file lock. */

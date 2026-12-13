@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { execFileSync, spawn } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import type { Config } from "./config.js";
 import type { NativeDesktopTrigger } from "./persistent-service.js";
+import { windowsPortOwner, windowsProcessesByImage, windowsQuitProcess, windowsProcessAlive, windowsCommandExe } from "./windows-process.js";
 
 // The renderer forwards requests into the desktop's existing local daemon.
 // No UI controls, account tokens, CLI host or model are created by this code.
@@ -127,7 +129,27 @@ export interface NativeDesktopProcessControl {
 const DEFAULT_PROCESS_CONTROL: NativeDesktopProcessControl = {
   run: (file,args,timeoutMs) => execFileSync(file,args,{encoding:"utf8",timeout:timeoutMs}),
   launch(executable,cdpPort) {
-    const child=spawn(executable,[],{detached:true,stdio:"ignore",env:{...process.env,WORKBUDDY_REMOTE_DEBUGGING_PORT:String(cdpPort)}});
+    // WorkBuddyCN on Windows only opens the DevTools port from the
+    // --remote-debugging-port launch flag; the WORKBUDDY_REMOTE_DEBUGGING_PORT
+    // environment variable alone does not enable it. Pass the flag explicitly
+    // (and keep the env var for versions that read it).
+    // A direct spawn lands on the caller's (hidden) desktop: the Electron app
+    // starts but exits within ~10-80s with no visible window. Launching
+    // through explorer.exe puts it on the interactive desktop (visible window,
+    // stays alive). explorer.exe takes no arguments for the target, so build a
+    // shortcut (.lnk) carrying the flag and open it via explorer. Fall back to
+    // a direct spawn if the shortcut path fails.
+    if (process.platform === "win32") {
+      try {
+        const dir = path.dirname(executable);
+        const link = path.join(os.tmpdir(), "WorkBuddy-CDP.lnk");
+        const q = (s: string) => "'" + String(s).replaceAll("'", "''") + "'";
+        const ps = "$ws = New-Object -ComObject WScript.Shell; $lnk = $ws.CreateShortcut(" + q(link) + "); $lnk.TargetPath = " + q(executable) + "; $lnk.Arguments = " + q("--remote-debugging-port=" + cdpPort) + "; $lnk.WorkingDirectory = " + q(dir) + "; $lnk.Save(); Start-Process explorer.exe -ArgumentList " + q(link);
+        execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { encoding: "utf8", timeout: 15000, stdio: "ignore" });
+        return;
+      } catch { /* fall through to direct spawn */ }
+    }
+    const child=spawn(executable,["--remote-debugging-port=" + cdpPort],{detached:true,stdio:"ignore",env:{...process.env,WORKBUDDY_REMOTE_DEBUGGING_PORT:String(cdpPort)}});
     child.on("error",()=>undefined);child.unref();
   },
   pause: milliseconds => new Promise(resolve=>setTimeout(resolve,milliseconds)),
@@ -148,6 +170,13 @@ export class NativeDesktopRpcTrigger implements NativeDesktopTrigger {
   }
 
   private portState(): "absent" | "native" | "foreign" | "unavailable" {
+    if (process.platform === "win32") {
+      let owner;
+      try { owner = windowsPortOwner(this.cdpPort); } catch { return "unavailable"; }
+      if (!owner) return "absent";
+      const expected = path.basename(this.config.cliElectronPath).toLowerCase();
+      return owner.image.toLowerCase() === expected ? "native" : "foreign";
+    }
     let output:string;
     try {
       output = this.processControl.run("/usr/sbin/lsof", ["-nP", `-iTCP:${this.cdpPort}`, "-sTCP:LISTEN", "-Fp"], 3000);
@@ -165,11 +194,21 @@ export class NativeDesktopRpcTrigger implements NativeDesktopTrigger {
 
   private nativePids(): number[] {
     const executable=path.resolve(this.config.cliElectronPath);
+    if (process.platform === "win32") {
+      const image = path.basename(this.config.cliElectronPath);
+      return windowsProcessesByImage(image).flatMap((proc) => {
+        const command = (proc.commandLine ?? "").trim();
+        const exe = windowsCommandExe(command);
+        const isApp = !!exe && path.resolve(exe).toLowerCase() === executable.toLowerCase();
+        return isApp && !/--type=|--stdio|cli\/bin|sidecar-entry|daemon-app-server/.test(command) ? [proc.pid] : [];
+      });
+    }
     const output = this.processControl.run("/bin/ps", ["-axo", "pid=,command="], 3000);
     return output.split("\n").flatMap(line => {const match=line.trim().match(/^(\d+)\s+(.+)$/);const command=match?.[2]??"";return match && (command===executable||command.startsWith(executable+" --"))&&!/--type=|--stdio|cli\/bin|sidecar-entry|daemon-app-server/.test(command) ? [Number(match[1])] : [];});
   }
 
   private rootPidExists(pid:number): boolean {
+    if (process.platform === "win32") return windowsProcessAlive(pid);
     try {return this.processControl.run("/bin/ps",["-p",String(pid),"-o","pid="],3000).trim()===String(pid);}
     catch(error){if(noProcessMatch(error))return false;throw error;}
   }
@@ -199,7 +238,8 @@ export class NativeDesktopRpcTrigger implements NativeDesktopTrigger {
         if(current.length!==1||current[0]!==rootPid||this.portState()!=="absent")throw new Error("Native WorkBuddy changed during setup; no restart was requested");
         // WorkBuddy's SIGTERM handler calls process.exit directly. The native
         // application quit event runs its ordinary before-quit teardown instead.
-        this.processControl.run("/usr/bin/osascript",["-e",'tell application id "com.tencent.workbuddy.mac" to quit'],15000);
+        if (process.platform === "win32") windowsQuitProcess(rootPid);
+        else this.processControl.run("/usr/bin/osascript",["-e",'tell application id "com.tencent.workbuddy.mac" to quit'],15000);
         for(let retry=0;retry<40&&this.rootPidExists(rootPid);retry++)await this.processControl.pause(250);
         if(this.rootPidExists(rootPid))throw new Error("Native WorkBuddy did not finish its graceful setup restart");
         if(this.nativePids().length)throw new Error("Another WorkBuddy root appeared during setup; no replacement was launched");
@@ -212,8 +252,15 @@ export class NativeDesktopRpcTrigger implements NativeDesktopTrigger {
     }
     const response = await fetch(`http://127.0.0.1:${this.cdpPort}/json/list`, {signal:AbortSignal.timeout(4000)});
     const targets = await response.json() as Array<{type?:string;url?:string;webSocketDebuggerUrl?:string}>;
-    const executableRoot = path.resolve(this.config.cliElectronPath,"../../Resources/app.asar");
-    const target = targets.find(item => item.type === "page" && item.url?.startsWith(`file://${executableRoot}/`) && !item.url.includes("splash") && item.webSocketDebuggerUrl);
+    // macOS: <App>.app/Contents/MacOS/Electron -> ../../Resources/app.asar.
+    // Windows (WorkBuddyCN): versions\<semver>\WorkBuddy-app.exe -> resources\app.asar.
+    const executableRoot = process.platform === "win32"
+      ? path.join(path.dirname(this.config.cliElectronPath), "resources", "app.asar")
+      : path.resolve(this.config.cliElectronPath,"../../Resources/app.asar");
+    const asarUrlPrefix = process.platform === "win32"
+      ? "file:///" + executableRoot.split(path.sep).join("/") + "/"
+      : "file://" + executableRoot + "/";
+    const target = targets.find(item => item.type === "page" && item.url?.startsWith(asarUrlPrefix) && !item.url.includes("splash") && item.webSocketDebuggerUrl);
     if (!target?.webSocketDebuggerUrl) throw new Error("WorkBuddy main renderer is not ready");
     const url = new URL(target.webSocketDebuggerUrl);
     if (!['127.0.0.1','localhost'].includes(url.hostname) || Number(url.port) !== this.cdpPort || url.protocol !== 'ws:') throw new Error("Native debugger target is not the registered loopback endpoint");
