@@ -8,6 +8,8 @@ const config = loadConfig();
 const [major = 0, minor = 0] = process.versions.node.split(".").map(Number);
 const nodeSupported = major > 22 || (major === 22 && minor >= 5);
 const macOS = process.platform === "darwin";
+const windows = process.platform === "win32";
+const desktopSupported = macOS || windows;
 const applicationPresent = fs.existsSync(config.cliElectronPath);
 const desktopRoute = ["desktop-acp", "desktop-queue"].includes(config.backend);
 const checks = { nodeSupported, macOS, applicationPresent, desktopRoute };
@@ -17,12 +19,18 @@ let ready = false;
 let connectionStatus = "not_checked";
 
 if (!nodeSupported) nextSteps.push("Install Node.js 22.5 or later, then build the project again.");
-if (!macOS) nextSteps.push("This desktop setup is documented for macOS; verify platform support before continuing.");
+if (!desktopSupported) nextSteps.push("This desktop setup is documented for macOS and Windows; verify platform support before continuing.");
 if (!applicationPresent) nextSteps.push("Install WorkBuddy or configure WORKBUDDY_CLI_ELECTRON for its local application.");
 if (!desktopRoute) nextSteps.push("Set WORKBUDDY_BACKEND=desktop-queue in the project .env and restart the MCP server.");
 
-if (nodeSupported && macOS && applicationPresent && desktopRoute) {
-  try {
+if (nodeSupported && desktopSupported && applicationPresent && desktopRoute) {
+  if (windows) {
+    // The CLI health probe uses macOS-only process inspection (lsof); on
+    // Windows it is skipped. A registered desktop session plus a running
+    // queue listener is the live check instead.
+    connectionStatus = "probe_unsupported_on_windows";
+    nextSteps.push("Bootstrap the dedicated native WorkBuddy conversation to run bin\\workbuddy-worker.cmd claim, then retry while it is waiting.");
+  } else try {
     const result = await new WorkBuddyClient({ ...config, requestTimeoutMs: Math.min(config.requestTimeoutMs, 10_000) }).health();
     online = result.online;
     ready = result.ready === true;
@@ -36,7 +44,7 @@ if (nodeSupported && macOS && applicationPresent && desktopRoute) {
 }
 
 console.log(JSON.stringify({
-  ok: nodeSupported && macOS && applicationPresent && desktopRoute && online && ready,
+  ok: nodeSupported && desktopSupported && applicationPresent && desktopRoute && online && ready,
   backend: config.backend,
   checks,
   online,
@@ -47,4 +55,4 @@ console.log(JSON.stringify({
   nextSteps,
   note: "A successful health probe only confirms current connectivity, not task execution or video acceptance.",
 }, null, 2));
-process.exitCode = nodeSupported && macOS && applicationPresent && desktopRoute && online && ready ? 0 : 1;
+process.exitCode = nodeSupported && desktopSupported && applicationPresent && desktopRoute && online && ready ? 0 : 1;

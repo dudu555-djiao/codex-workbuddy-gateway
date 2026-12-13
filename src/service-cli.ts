@@ -10,6 +10,7 @@ import { readDesktopSession } from "./desktop-runtime.js";
 import { runsDirectory, writePrivateJson } from "./run-journal.js";
 import { pumpWorkspaceWorkers, recoverExpiredAttempt, readServiceRegistration, registeredServiceConfig, serviceRegistrationPath, validateServiceRegistration, type NativeDesktopTrigger, type ServiceRegistration } from "./persistent-service.js";
 import { WorkspaceWorkers, readWorkspaceWorkers } from "./workspace-workers.js";
+import { installWindowsService, windowsServiceStatus, uninstallWindowsService, windowsTaskNameFor, readWindowsEnvVar, writeWindowsEnvVar, removeWindowsEnvVar } from "./windows-service.js";
 
 const DEBUG_ENV = "WORKBUDDY_REMOTE_DEBUGGING_PORT";
 interface CommandResult { status: number; stdout: string; stderr?: string }
@@ -56,7 +57,7 @@ export interface InstallServiceOptions {
 }
 
 export function installService(options: InstallServiceOptions, run: LaunchctlRunner = launchctl): { ok: true; registration: ServiceRegistration; configFile: string; restartWorkBuddyRequired: boolean } {
-  if ((options.platform ?? process.platform) !== "darwin") throw new Error("Persistent desktop service installation requires macOS launchd");
+  if ((options.platform ?? process.platform) !== "darwin" && (options.platform ?? process.platform) !== "win32") throw new Error("Persistent desktop service installation requires macOS launchd or Windows Task Scheduler");
   const projectDir = fs.realpathSync(options.projectDir);
   // Keep the native session's path spelling (macOS /var may alias /private/var).
   const workspace = path.resolve(options.workspace);
@@ -67,6 +68,45 @@ export function installService(options: InstallServiceOptions, run: LaunchctlRun
   const evidence = readDesktopSession(options.config.workbuddyConfigDir, options.sessionId);
   if (!evidence.registered) throw new Error(evidence.reason ?? "The dedicated WorkBuddy desktop session is not registered");
   if (evidence.cwd && path.resolve(evidence.cwd) !== workspace) throw new Error("The selected WorkBuddy desktop session uses another workspace");
+  if ((options.platform ?? process.platform) === "win32") {
+    const configFile = serviceRegistrationPath(projectDir);
+    const existing = readServiceRegistration(configFile);
+    const currentEnv = readWindowsEnvVar(DEBUG_ENV);
+    const previousEnv = existing?.windowsEnvPrevious && currentEnv.present && currentEnv.value === String(existing.cdpPort) ? existing.windowsEnvPrevious : currentEnv;
+    const taskName = windowsTaskNameFor(projectDir);
+    const launcherPath = path.join(projectDir, "data", "service-launcher.cmd");
+    const logs = path.join(projectDir, "data", "service-logs");
+    fs.mkdirSync(logs, { recursive: true });
+    for (const name of ["stdout.log", "stderr.log"]) {
+      const file = path.join(logs, name);
+      fs.closeSync(fs.openSync(file, "a"));
+    }
+    const registration: ServiceRegistration = {
+      version: 1, sessionId: options.sessionId, workspace, projectDir, nodeBin, cdpPort: options.cdpPort,
+      dbFile: options.config.dbFile, runsDir: runsDirectory(options.config), workbuddyConfigDir: options.config.workbuddyConfigDir, cliElectronPath: options.config.cliElectronPath,
+      intervalMs: options.intervalMs ?? 1500, installedAt: new Date().toISOString(), windowsTaskName: taskName, launcherPath, windowsEnvPrevious: previousEnv,
+    };
+    validateServiceRegistration(registration);
+    writePrivateJson(configFile, registration);
+    try {
+      installWindowsService({
+        taskName, launcherPath, nodeBin,
+        scriptPath: path.join(projectDir, "dist", "service-cli.js"),
+        scriptArgs: ["run", "--config", configFile],
+        env: { [DEBUG_ENV]: String(options.cdpPort) },
+        workingDir: projectDir,
+        stdoutLog: path.join(logs, "stdout.log"),
+        stderrLog: path.join(logs, "stderr.log"),
+      });
+    } catch (error) {
+      if (existing) writePrivateJson(configFile, existing);
+      else fs.rmSync(configFile, { force: true });
+      throw error;
+    }
+    const restartRequired = !currentEnv.present || currentEnv.value !== String(options.cdpPort);
+    if (restartRequired) writeWindowsEnvVar(DEBUG_ENV, String(options.cdpPort));
+    return { ok: true, registration, configFile, restartWorkBuddyRequired: restartRequired };
+  }
   const configFile = serviceRegistrationPath(projectDir);
   const existing = readServiceRegistration(configFile);
   const currentEnv = environmentValue(run);
@@ -118,6 +158,15 @@ export function installService(options: InstallServiceOptions, run: LaunchctlRun
 export function serviceStatus(configFile: string, run: LaunchctlRunner = launchctl, uid = process.getuid?.()): Record<string, unknown> {
   const registration = readServiceRegistration(configFile);
   if (!registration) return { ok: true, installed: false, configFile };
+  if (registration.windowsTaskName) {
+    const native = readDesktopSession(registration.workbuddyConfigDir, registration.sessionId);
+    const stateFile = path.join(registration.projectDir, "data", "persistent-service-status.json");
+    let state: unknown;
+    try { state = JSON.parse(fs.readFileSync(stateFile, "utf8")); } catch { state = undefined; }
+    const win = windowsServiceStatus(registration.windowsTaskName);
+    const workers=readWorkspaceWorkers(registeredServiceConfig(loadConfig(),registration),registration).map(worker=>({...worker,desktopRegistered:readDesktopSession(registration.workbuddyConfigDir,worker.sessionId).registered}));
+    return { ok: true, installed: win.exists, serviceLoaded: win.running, launchdLoaded: false, configFile, sessionId: registration.sessionId, workspace: registration.workspace, cdpPort: registration.cdpPort, desktopRegistered: workers.some(worker=>worker.state==='ready'&&worker.desktopRegistered), defaultDesktopRegistered:native.registered, workers, state };
+  }
   const native = readDesktopSession(registration.workbuddyConfigDir, registration.sessionId);
   const stateFile = path.join(registration.projectDir, "data", "persistent-service-status.json");
   let state: unknown;
@@ -130,6 +179,20 @@ export function serviceStatus(configFile: string, run: LaunchctlRunner = launchc
 export function uninstallService(configFile: string, run: LaunchctlRunner = launchctl, uid = process.getuid?.()): Record<string, unknown> {
   const registration = readServiceRegistration(configFile);
   if (!registration) return { ok: true, installed: false, configFile };
+  if (registration.windowsTaskName) {
+    uninstallWindowsService(registration.windowsTaskName, registration.launcherPath);
+    const current = readWindowsEnvVar(DEBUG_ENV);
+    let environmentRestored = false;
+    // Do not overwrite a later environment change made outside this installation.
+    if (registration.windowsEnvPrevious && current.present && current.value === String(registration.cdpPort)) {
+      if (registration.windowsEnvPrevious.present) writeWindowsEnvVar(DEBUG_ENV, registration.windowsEnvPrevious.value ?? "");
+      else removeWindowsEnvVar(DEBUG_ENV);
+      environmentRestored = true;
+    }
+    fs.rmSync(configFile, { force: true });
+    fs.rmSync(path.join(registration.projectDir, "data", "persistent-service-status.json"), { force: true });
+    return { ok: true, installed: false, environmentRestored, taskHistoryPreserved: true, configFile };
+  }
   if (registration.launchdLabel && uid !== undefined) {
     const target = `gui/${uid}/${registration.launchdLabel}`;
     const result = run(["bootout", target]);
@@ -152,7 +215,10 @@ async function runService(configFile: string): Promise<void> {
   const registration = readServiceRegistration(configFile);
   if (!registration) throw new Error("Persistent service registration is missing; run install first");
   const config = registeredServiceConfig(loadConfig(), registration);
-  checked(launchctl, ["setenv", DEBUG_ENV, String(registration.cdpPort)]);
+  // macOS sets the debug port in the launchd user environment; on Windows the
+  // installer already persisted it with setx and the launcher passes it to the
+  // service process, so there is nothing to set at run time.
+  if (process.platform !== "win32") checked(launchctl, ["setenv", DEBUG_ENV, String(registration.cdpPort)]);
   // Dynamic factory keeps the service testable without importing native/CDP machinery.
   const module = await import(new URL("./native-desktop-trigger.js", import.meta.url).href) as { createNativeDesktopTrigger?: (config: Config, options: { cdpPort: number }) => NativeDesktopTrigger | Promise<NativeDesktopTrigger> };
   if (typeof module.createNativeDesktopTrigger !== "function") throw new Error("The native desktop trigger factory is unavailable; rebuild the complete project");

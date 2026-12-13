@@ -10,6 +10,7 @@ import { HubEngine } from "./engine.js";
 import { WorkBuddyProvider } from "./workbuddy.js";
 import { createHubServer } from "./http.js";
 import { AgentHubClient } from "./client.js";
+import { installWindowsService, uninstallWindowsService, windowsTaskNameFor } from "../windows-service.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const directory = path.resolve(process.env.AGENT_HUB_STATE_DIR ?? path.join(root, "data", "platform"));
@@ -60,9 +61,48 @@ async function serve() {
   };
   process.on("SIGINT", () => void stop()); process.on("SIGTERM", () => void stop());
 }
+async function installWindowsHub() {
+  const taskName = windowsTaskNameFor(root, "-hub");
+  const launcherPath = path.join(directory, "service-launcher.cmd");
+  if (command === "uninstall") {
+    uninstallWindowsService(taskName, launcherPath);
+    process.stdout.write("Agent Hub service removed; task records preserved.\n");
+    return;
+  }
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  installWindowsService({
+    taskName, launcherPath, nodeBin: process.execPath,
+    scriptPath: path.join(root, "dist", "platform", "cli.js"),
+    scriptArgs: ["serve"],
+    env: {
+      WORKBUDDY_NODE_BIN: process.execPath,
+      AGENT_HUB_STATE_DIR: directory,
+      AGENT_HUB_PORT: process.env.AGENT_HUB_PORT ?? "18492",
+      AGENT_HUB_MAX_CONCURRENT: process.env.AGENT_HUB_MAX_CONCURRENT ?? "1",
+    },
+    workingDir: root,
+    stdoutLog: path.join(directory, "stdout.log"),
+    stderrLog: path.join(directory, "stderr.log"),
+  });
+  const until = Date.now() + 10_000;
+  while (Date.now() < until) {
+    try {
+      const connection = JSON.parse(fs.readFileSync(path.join(directory, "connection.json"), "utf8"));
+      if (alive(connection.pid)) {
+        await AgentHubClient.local(directory).request("/v1/health", "GET", undefined, AbortSignal.timeout(1000));
+        process.stdout.write("Agent Hub service ready: " + connection.url + "\n");
+        return;
+      }
+    } catch {}
+    await new Promise(resolve => setTimeout(resolve, 200));
+  }
+  throw new Error("Agent Hub service installed but not ready after 10 seconds; inspect " + path.join(directory, "stderr.log"));
+}
+
 async function main() {
   if (command === "serve") return serve();
   if (command === "install" || command === "uninstall") {
+    if (process.platform === "win32") return installWindowsHub();
     if (process.platform !== "darwin" || process.getuid?.() === undefined || !process.env.HOME) throw new Error("Service installation currently requires macOS");
     const plist = path.join(process.env.HOME, "Library", "LaunchAgents", `${label}.plist`);
     const domain = `gui/${process.getuid()}`;

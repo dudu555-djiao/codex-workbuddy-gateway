@@ -68,7 +68,9 @@ node /path/to/gateway/scripts/workbuddy-call.mjs workbuddy_list_workspaces '{}'
 
 独立 Skill 包没有 `package.json`，不能在其中运行 `npm run skill:install`；该命令只在完整项目目录可用。要使用 `detail: brief`，Gateway 需为 v0.3.1 或更新版本；旧版没有该参数时 Skill 会使用兼容流程。
 
-首次环境要求：macOS、能正常运行的 Codex（桌面版或 CLI；注册需可用的 `codex` 命令）、已登录且有模型可用额度的 WorkBuddy、Node.js 与 npm。本项目实测 WorkBuddy 5.7.6；Windows/Linux 和其他 WorkBuddy 版本尚未验证。个人用户不需要企业资质、WorkBuddy 开放平台应用、client_secret 或 OpenAI API key，使用自己 WorkBuddy 已有的模型和工具。
+首次环境要求：macOS、能正常运行的 Codex（桌面版或 CLI；注册需可用的 `codex` 命令）、已登录且有模型可用额度的 WorkBuddy、Node.js 与 npm。本项目实测 WorkBuddy 5.7.6；其他 WorkBuddy 版本尚未验证。
+
+Windows 适配（2026-12-11 完成，Windows 11 + WorkBuddyCN 5.12.3/5.13.1 已端到端实测）：Windows 10/11 + Node.js 22.13+ + WorkBuddyCN 5.12.3。默认配置指向 D:\WorkBuddyCN\versions\<版本>\WorkBuddy-app.exe 与 %USERPROFILE%\.workbuddy-ai（以本机实测的 workbuddy.db 为准）；可用环境变量 WORKBUDDY_CLI_ELECTRON / WORKBUDDY_CONFIG_DIR 覆盖。持久服务改用任务计划程序（登录时启动，任务名 CodexWorkBuddyService-<hash>）+ 生成的 data\service-launcher.cmd，调试端口用 setx WORKBUDDY_REMOTE_DEBUGGING_PORT 写入用户环境变量；安装与状态检查为 bin\workbuddy-service.cmd install/status/uninstall。MCP 注册（Windows）：codex mcp add workbuddy -- "<项目目录>\bin\workbuddy-gateway.cmd"（需另行确认后执行）。WorkBuddyCN 的 CDP 端口与原生 RPC（session:sendMessage 等）已实测与 macOS 版一致，任务可被桌面端正常领取执行。个人用户不需要企业资质、WorkBuddy 开放平台应用、client_secret 或 OpenAI API key，使用自己 WorkBuddy 已有的模型和工具。
 
 Codex 可以直接完成依赖安装、构建、Skill 安装和 MCP 注册。v0.6.0 使用 `ensure_workspace` 原生创建会话并在首次需要时安装持久服务；用户处理登录和原生权限。业务派工和返工自动走队列。电脑关机或用户登出时服务不能执行；下次登录恢复仍依赖有效登录、权限和兼容接口。保留的旧临时监听模式需要在监听结束后重新粘贴启动指令。
 
@@ -137,6 +139,8 @@ WORKBUDDY_BACKEND=desktop-queue
 ```bash
 PROJECT_DIR="$(pwd)"
 codex mcp add workbuddy -- "$PROJECT_DIR/bin/workbuddy-gateway"
+
+Windows：codex mcp add workbuddy -- "<项目目录>\bin\workbuddy-gateway.cmd"（需另行确认后执行）。
 ```
 
 若已有配置，先用 `codex mcp get workbuddy` 核对路径，不覆盖其他 MCP。重新打开 Codex 对话或重启 MCP，使新版工具生效。
